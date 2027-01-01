@@ -1,0 +1,503 @@
+diff --git a/bluetooth/src/main/kotlin/org/opensense/bluetooth/VehicleConnection.kt b/bluetooth/src/main/kotlin/org/opensense/bluetooth/VehicleConnection.kt
+index c526adf..b684e1e 100644
+--- a/bluetooth/src/main/kotlin/org/opensense/bluetooth/VehicleConnection.kt
++++ b/bluetooth/src/main/kotlin/org/opensense/bluetooth/VehicleConnection.kt
+@@ -23,7 +23,9 @@ class VehicleConnection(context: Context, scope: CoroutineScope, log: Diagnostic
+     private val context = context.applicationContext
+     private val adapter get() = context.getSystemService(BluetoothManager::class.java)?.adapter
+     /** Controls and state. Connect through this class so the device is checked first. */
+-    val engine = VehicleEngine(scope, log, ::canConnect, { Log.i("OpenSenseBluetooth", it); report(it) }, now = SystemClock::elapsedRealtime)
++    val engine = VehicleEngine(scope, log, ::canConnect, { Log.i("OpenSenseBluetooth", it); report(it) }, now = SystemClock::elapsedRealtime,
++        // This build is for first-generation (2011-2014) cars.
++        legacy = true)
+     val state get() = engine.state
+     private val mutableDevices = MutableStateFlow<List<PairedHeadUnit>>(emptyList())
+     val devices = mutableDevices.asStateFlow()
+diff --git a/core/src/main/kotlin/org/opensense/core/protocol/CarSession.kt b/core/src/main/kotlin/org/opensense/core/protocol/CarSession.kt
+new file mode 100644
+index 0000000..072487f
+--- /dev/null
++++ b/core/src/main/kotlin/org/opensense/core/protocol/CarSession.kt
+@@ -0,0 +1,20 @@
++package org.opensense.core.protocol
++
++import org.opensense.core.model.LiveVehicle
++
++/** One connection's conversation with the head unit, whichever message format the car uses. */
++interface CarSession {
++    val vehicle: LiveVehicle
++    val ready: Boolean
++    val welcomed: Boolean
++    val busy: Boolean
++    val celsius: Boolean?
++    val healthAt: Long
++    val shapes: Map<String, Int>
++    fun prompt(first: Boolean, gapMillis: Long): List<SessionWrite>
++    fun receive(bytes: ByteArray): SessionUpdate
++    fun current(): LiveVehicle
++    fun missing(): List<HeadUnitPage> = emptyList()
++    /** Questions to repeat, for a head unit that only answers when asked. Called once a tick. */
++    fun poll(): List<SessionWrite> = emptyList()
++}
+diff --git a/core/src/main/kotlin/org/opensense/core/protocol/LegacyFrameDecoder.kt b/core/src/main/kotlin/org/opensense/core/protocol/LegacyFrameDecoder.kt
+new file mode 100644
+index 0000000..5ea48ee
+--- /dev/null
++++ b/core/src/main/kotlin/org/opensense/core/protocol/LegacyFrameDecoder.kt
+@@ -0,0 +1,99 @@
++package org.opensense.core.protocol
++
++/** Raw legacy-profile packet, accepted offline after framing and checksum checks only. */
++data class LegacyFrame(
++    val version: Int,
++    val applicationId: Int,
++    val messageNumber: Int,
++    val messageType: Int,
++    val featureId: Int,
++    val functionId: Int,
++    val payload: ByteArray,
++)
++
++sealed interface LegacyDecodeResult {
++    data class Packet(val frame: LegacyFrame) : LegacyDecodeResult
++    data class Rejected(val reason: String) : LegacyDecodeResult
++}
++
++/** CRC-16/XMODEM parameters recovered statically: poly 0x1021, init 0, no reflection/xor. */
++object LegacyCrc16 {
++    fun compute(bytes: ByteArray, endExclusive: Int = bytes.size): Int {
++        require(endExclusive in 0..bytes.size)
++        var remainder = 0
++        for (index in 0 until endExclusive) {
++            remainder = remainder xor ((bytes[index].toInt() and 255) shl 8)
++            repeat(8) {
++                remainder = ((remainder shl 1) xor
++                    if (remainder and 0x8000 != 0) 0x1021 else 0) and 0xffff
++            }
++        }
++        return remainder
++    }
++}
++
++/**
++ * Framing for the com.visteon 0.46 profile (first-generation XUV500).
++ * Incremental processing retains at most 266 bytes, including a possible partial packet.
++ * Header and payload values remain raw; acceptance establishes no hardware compatibility.
++ */
++class LegacyFrameDecoder {
++    private val pending = ArrayList<Byte>(MAX_FRAME_BYTES)
++    val bufferedBytes: Int get() = pending.size
++
++    fun reset() = pending.clear()
++
++    fun feed(bytes: ByteArray): List<LegacyDecodeResult> = buildList {
++        var discardedGarbage = false
++        for (byte in bytes) {
++            if (pending.isEmpty() && unsigned(byte) != START) {
++                if (!discardedGarbage) add(LegacyDecodeResult.Rejected("missing_start"))
++                discardedGarbage = true
++                continue
++            }
++            discardedGarbage = false
++            pending.add(byte)
++            while (pending.size >= HEADER_BYTES) {
++                if (unsigned(pending[0]) != START) {
++                    pending.removeAt(0)
++                    continue
++                }
++                val payloadSize = unsigned(pending[7])
++                val frameSize = HEADER_BYTES + payloadSize + TRAILER_BYTES
++                if (pending.size < frameSize) break
++                val packet = ByteArray(frameSize) { pending[it] }
++                val checksumOffset = HEADER_BYTES + payloadSize
++                val suppliedChecksum = (unsigned(packet[checksumOffset]) shl 8) or
++                    unsigned(packet[checksumOffset + 1])
++                val error = when {
++                    unsigned(packet.last()) != END -> "invalid_end"
++                    LegacyCrc16.compute(packet, checksumOffset) != suppliedChecksum -> "invalid_checksum"
++                    else -> null
++                }
++                if (error != null) {
++                    add(LegacyDecodeResult.Rejected(error))
++                    pending.removeAt(0)
++                    while (pending.isNotEmpty() && unsigned(pending[0]) != START) pending.removeAt(0)
++                } else {
++                    add(LegacyDecodeResult.Packet(LegacyFrame(
++                        unsigned(packet[1]), unsigned(packet[2]), unsigned(packet[3]),
++                        unsigned(packet[4]), unsigned(packet[5]), unsigned(packet[6]),
++                        packet.copyOfRange(HEADER_BYTES, checksumOffset),
++                    )))
++                    repeat(frameSize) { pending.removeAt(0) }
++                }
++            }
++        }
++    }
++
++    private fun unsigned(value: Byte) = value.toInt() and 255
++
++    companion object {
++        const val MAX_PAYLOAD_BYTES = 255
++        const val MAX_FRAME_BYTES = 266
++        private const val HEADER_BYTES = 8
++        private const val TRAILER_BYTES = 3
++        private const val START = 0xed
++        private const val END = 0xee
++    }
++}
+diff --git a/core/src/main/kotlin/org/opensense/core/protocol/LegacySession.kt b/core/src/main/kotlin/org/opensense/core/protocol/LegacySession.kt
+new file mode 100644
+index 0000000..bfdbc96
+--- /dev/null
++++ b/core/src/main/kotlin/org/opensense/core/protocol/LegacySession.kt
+@@ -0,0 +1,115 @@
++package org.opensense.core.protocol
++
++import org.opensense.core.model.*
++
++/** Messages of the first-generation app, com.visteon 0.46: ED, header, payload, CRC, EE. */
++object LegacyCommands {
++    fun frame(type: Int, feature: Int, function: Int, value: Int = 1, number: Int = 0): ByteArray {
++        val bytes = listOf(0xed, 1, 1, number, type, feature, function, 1, value, 0, 0, 0xee).map(Int::toByte).toByteArray()
++        val crc = LegacyCrc16.compute(bytes, 9)
++        bytes[9] = (crc shr 8).toByte(); bytes[10] = crc.toByte()
++        return bytes
++    }
++    fun startup() = frame(0x11, 5, 1)
++    fun request(feature: Int, function: Int) = frame(0x20, feature, function, number = 1)
++    fun ack(feature: Int, function: Int) = frame(1, feature, function)
++    /** The original asks about alerts by sending a "not acknowledged" for each. */
++    fun alertQuery(function: Int) = frame(2, 1, function)
++    fun volume(value: Int) = frame(0x11, 4, 2, value)
++    fun media(action: MediaAction): ByteArray? = when (action) {
++        MediaAction.PLAY, MediaAction.PAUSE -> 1
++        MediaAction.NEXT -> 2; MediaAction.PREVIOUS -> 3; MediaAction.RADIO -> 4; MediaAction.CD -> 5
++        MediaAction.USB -> 6; MediaAction.IPOD -> 7; MediaAction.BLUETOOTH -> 8; MediaAction.AUX -> 9
++        MediaAction.FORWARD, MediaAction.REWIND -> null
++    }?.let { frame(0x11, 4, 1, it) }
++}
++
++/**
++ * First-generation BlueSense. As lenient as the original: any message with a good checksum means the
++ * head unit is there; it does not wait for one particular startup reply.
++ */
++class LegacySession(private val silence: Long = VehicleSession.SILENCE_MILLIS, private val now: () -> Long = System::currentTimeMillis) : CarSession {
++    private val decoder = LegacyFrameDecoder()
++    private var lastAccepted = now()
++    private var polled = 0L
++    private var alerted = 0L
++    @Volatile override var vehicle = LiveVehicle(); private set
++    @Volatile override var ready = false; private set
++    override val welcomed get() = false
++    override val busy get() = false
++    override val celsius: Boolean get() = true
++    override val healthAt get() = 0L
++    @Volatile override var shapes: Map<String, Int> = emptyMap(); private set
++
++    override fun prompt(first: Boolean, gapMillis: Long) = listOf(SessionWrite(LegacyCommands.startup()))
++
++    @Synchronized override fun receive(bytes: ByteArray): SessionUpdate {
++        val writes = mutableListOf<SessionWrite>()
++        var accepted = 0; var rejected = 0
++        decoder.feed(bytes).forEach { result -> when (result) {
++            is LegacyDecodeResult.Rejected -> rejected++
++            is LegacyDecodeResult.Packet -> {
++                val f = result.frame
++                accepted++; lastAccepted = now(); ready = true
++                // Kinds and counts only, for the connection report.
++                val shape = "${f.messageType}.${f.featureId}.${f.functionId}/${f.payload.size}"
++                if (shape in shapes || shapes.size < 40) shapes = shapes + (shape to (shapes[shape] ?: 0) + 1)
++                if (f.messageType == 0x21 && apply(f.featureId, f.functionId, f.payload.map { it.toInt() and 255 }))
++                    writes += SessionWrite(LegacyCommands.ack(f.featureId, f.functionId))
++            }
++        } }
++        return SessionUpdate(writes, accepted, rejected)
++    }
++
++    @Synchronized override fun poll(): List<SessionWrite> {
++        if (!ready) return emptyList()
++        val time = now()
++        val writes = mutableListOf<ByteArray>()
++        if (polled == 0L || time - polled >= POLL_MILLIS) {
++            polled = time
++            listOf(2 to 1, 3 to 1, 4 to 1, 4 to 2, 4 to 3).forEach { writes += LegacyCommands.request(it.first, it.second) }
++        }
++        if (alerted == 0L || time - alerted >= ALERT_MILLIS) {
++            alerted = time
++            listOf(5, 2, 1, 4).forEach { writes += LegacyCommands.alertQuery(it) }
++        }
++        return writes.mapIndexed { i, b -> SessionWrite(b, i * 150L) }
++    }
++
++    private fun flag(i: Int) = when (i) { 0 -> false; 1 -> true; else -> null }
++    private fun List<Int>.word(offset: Int) = (this[offset] shl 8) or this[offset + 1]
++    private fun media() = vehicle.media ?: LiveMedia()
++
++    private fun apply(feature: Int, function: Int, p: List<Int>): Boolean {
++        vehicle = when {
++            feature == 1 && p.isNotEmpty() -> when (function) {
++                1 -> vehicle.copy(service = p[0]); 2 -> vehicle.copy(doors = p[0]); 4 -> vehicle // No brake reading in this app yet.
++                5 -> vehicle // Tyre codes of this generation are not understood well enough to show.
++                else -> return false
++            }
++            feature == 2 && function == 1 && p.size >= 5 -> vehicle.copy(wipers = p[0], parkLamp = p[1], lamps = p[2], range = p.word(3))
++            feature == 2 && function == 3 && p.size >= 2 -> vehicle.copy(speed = p.word(0))
++            feature == 3 && function == 1 && p.size >= 8 -> vehicle.copy(climate = LiveClimate(
++                // The screens count the fan from 1.
++                fan = p[0] + 1, mode = p[1], econ = flag(p[2]), auto = flag(p[3]), ac = flag(p[4]), recirculate = flag(p[5]),
++                target = p[6].takeIf { it != 255 && it != 0 }?.let { it * .5 - 40 },
++                outside = p[7].takeIf { it != 255 && it != 0 }?.let { it - 40.0 }))
++            feature == 4 && function == 1 && p.isNotEmpty() -> vehicle.copy(media = media().copy(source = source(p[0])))
++            feature == 4 && function == 2 && p.size >= 2 -> vehicle.copy(media = media().copy(volume = p[1]))
++            feature == 4 && function == 3 && p.size >= 2 -> vehicle.copy(media = media().copy(
++                title = p.drop(1).takeWhile { it != 0 }.filter { it in 32..126 }.take(80).map(Int::toChar).joinToString("").trim().ifBlank { null }))
++            else -> return false
++        }
++        return true
++    }
++    /** From the original's numbering (1-5 radio bands, 6 CD, 8 USB, 9 iPod, 10 Bluetooth, 11 AUX) to the screens'. */
++    private fun source(code: Int): Int? = when (code) {
++        in 1..5 -> 4; 6, 12 -> 5; 8, 13 -> 1; 9 -> 0; 10 -> 3; 11 -> 2; else -> null
++    }
++
++    @Synchronized override fun current(): LiveVehicle {
++        if (now() - lastAccepted > silence) vehicle = LiveVehicle()
++        return vehicle
++    }
++    private companion object { const val POLL_MILLIS = 5_000L; const val ALERT_MILLIS = 20_000L }
++}
+diff --git a/core/src/main/kotlin/org/opensense/core/protocol/VehicleSession.kt b/core/src/main/kotlin/org/opensense/core/protocol/VehicleSession.kt
+index 97d8329..5455fc6 100644
+--- a/core/src/main/kotlin/org/opensense/core/protocol/VehicleSession.kt
++++ b/core/src/main/kotlin/org/opensense/core/protocol/VehicleSession.kt
+@@ -7,31 +7,31 @@ data class SessionUpdate(val writes: List<SessionWrite> = emptyList(), val accep
+     val rejected: Int = 0, val fatal: Boolean = false, val ended: Boolean = false)
+ 
+ /** One newer-BlueSense connection. No Android dependency. */
+-class VehicleSession(private val silence: Long = SILENCE_MILLIS, private val now: () -> Long = System::currentTimeMillis) {
++class VehicleSession(private val silence: Long = SILENCE_MILLIS, private val now: () -> Long = System::currentTimeMillis) : CarSession {
+     private val decoder = NewBlueSenseStreamDecoder()
+     private var lastBytes = 0L
+     private var lastAccepted = now()
+-    @Volatile var vehicle = LiveVehicle(); private set
+-    @Volatile var ready = false; private set
++    @Volatile override var vehicle = LiveVehicle(); private set
++    @Volatile override var ready = false; private set
+     /** The head unit answered the hello. */
+-    @Volatile var welcomed = false; private set
+-    @Volatile var busy = false; private set
+-    @Volatile var celsius: Boolean? = null; private set
++    @Volatile override var welcomed = false; private set
++    @Volatile override var busy = false; private set
++    @Volatile override var celsius: Boolean? = null; private set
+     /** When the car last answered the question for its health, 0 if never. */
+-    @Volatile var healthAt = 0L; private set
++    @Volatile override var healthAt = 0L; private set
+     private var runningSince = 0L
+     private var topSuggested = 0
+     /** How often each kind of message arrived, keyed by "ID/length". Contents are not kept. */
+-    @Volatile var shapes: Map<String, Int> = emptyMap(); private set
++    @Volatile override var shapes: Map<String, Int> = emptyMap(); private set
+ 
+     /**
+      * Asks the head unit to start, as the original app does. The first time is only the hello;
+      * repeats add the configuration, which the original also sends without being asked.
+      */
+-    fun prompt(first: Boolean, gapMillis: Long) = listOfNotNull(SessionWrite(VehicleCommands.hello()),
++    override fun prompt(first: Boolean, gapMillis: Long) = listOfNotNull(SessionWrite(VehicleCommands.hello()),
+         if (first) null else SessionWrite(VehicleCommands.configuration(), gapMillis))
+ 
+-    @Synchronized fun receive(bytes: ByteArray): SessionUpdate {
++    @Synchronized override fun receive(bytes: ByteArray): SessionUpdate {
+         val time = now()
+         val stale = if (decoder.waiting && time - lastBytes > PARTIAL_FRAME_MILLIS) decoder.giveUpOnPartial() else emptyList()
+         lastBytes = time
+@@ -58,7 +58,7 @@ class VehicleSession(private val silence: Long = SILENCE_MILLIS, private val now
+         return SessionUpdate(writes, accepted, rejected, fatal, ended)
+     }
+     /** What the audio screen still lacks. The head unit has to be asked for these by name. */
+-    fun missing(): List<HeadUnitPage> = vehicle.media.let { m -> when {
++    override fun missing(): List<HeadUnitPage> = vehicle.media.let { m -> when {
+         m?.onRadio == true -> listOfNotNull(HeadUnitPage.STATION.takeIf { m.station == null }, HeadUnitPage.PRESETS.takeIf { m.presets.isEmpty() })
+         m?.source == 3 || m?.seekable == true -> listOfNotNull(HeadUnitPage.SONG.takeIf { m.title == null })
+         else -> emptyList()
+@@ -138,7 +138,7 @@ class VehicleSession(private val silence: Long = SILENCE_MILLIS, private val now
+      * The head unit sends most readings only when they change, so an old value still stands while
+      * the link is alive. Everything clears together once nothing valid has arrived for 20 seconds.
+      */
+-    @Synchronized fun current(): LiveVehicle {
++    @Synchronized override fun current(): LiveVehicle {
+         if (now() - lastAccepted > silence) vehicle = LiveVehicle()
+         // These come only when asked for, so an old answer says nothing about now.
+         else if (vehicle.health != null && now() - healthAt > HEALTH_STALE_MILLIS) { vehicle = vehicle.copy(health = null); runningSince = 0 }
+diff --git a/core/src/main/kotlin/org/opensense/core/session/VehicleEngine.kt b/core/src/main/kotlin/org/opensense/core/session/VehicleEngine.kt
+index 4bdbdf7..13382ff 100644
+--- a/core/src/main/kotlin/org/opensense/core/session/VehicleEngine.kt
++++ b/core/src/main/kotlin/org/opensense/core/session/VehicleEngine.kt
+@@ -51,7 +51,9 @@ private class Attempt(val automatic: Boolean, val number: Int) {
+  * so the whole life of a connection can be tested against a simulated head unit.
+  */
+ class VehicleEngine(private val scope: CoroutineScope, private val log: DiagnosticLog, private val permitted: () -> Boolean,
+-    private val report: (String) -> Unit = {}, private val timings: SessionTimings = SessionTimings(), private val now: () -> Long) : CarControls {
++    private val report: (String) -> Unit = {}, private val timings: SessionTimings = SessionTimings(), 
++    /** True for a first-generation XUV500 (the com.visteon app). */
++    private val legacy: Boolean = false, private val now: () -> Long) : CarControls {
+     private val mutable = MutableStateFlow(VehicleLinkState())
+     val state = mutable.asStateFlow()
+     private var job: Job? = null
+@@ -61,7 +63,7 @@ class VehicleEngine(private val scope: CoroutineScope, private val log: Diagnost
+     private var pageSince = 0L
+     private var asked = mutableMapOf<Pair<Int?, HeadUnitPage>, Int>()
+     private var outgoing: Channel<ByteArray>? = null
+-    private var session: VehicleSession? = null
++    private var session: CarSession? = null
+     private var lastCommand: Long? = null
+     private var generation = 0L
+     /** False once Android reports that the car dropped its call connection (ignition off, out of range). */
+@@ -74,7 +76,7 @@ class VehicleEngine(private val scope: CoroutineScope, private val log: Diagnost
+     @Synchronized fun showHealth(on: Boolean) { healthShown = on }
+     /** The first question, asked by the user. Ends as ANSWERED or, after a while, as SILENT. */
+     @Synchronized fun askHealth(): Boolean {
+-        if (mutable.value.link != VehicleLink.ACTIVE) return false
++        if (legacy || mutable.value.link != VehicleLink.ACTIVE) return false
+         trialSince = now(); healthAsked = 0; mutable.update { it.copy(health = HealthAsk.ASKING) }
+         return true
+     }
+@@ -83,7 +85,8 @@ class VehicleEngine(private val scope: CoroutineScope, private val log: Diagnost
+      * Asks for the car's health between everything else. The question is a page name like any other, so the head unit
+      * may send that page's readings instead of the open screen's; naming the open screen again right after gives them back.
+      */
+-    private fun healthTurn(protocol: VehicleSession, queue: Channel<ByteArray>, time: Long) {
++    private fun healthTurn(protocol: CarSession, queue: Channel<ByteArray>, time: Long) {
++        if (legacy) return
+         fun name() { pageDue = false; pageNamed = time; queue.trySend(VehicleCommands.page(page)) }
+         fun ask() { healthAsked = time; queue.trySend(VehicleCommands.page(HeadUnitPage.HEALTH)) }
+         if (trialSince != 0L) {
+@@ -110,7 +113,7 @@ class VehicleEngine(private val scope: CoroutineScope, private val log: Diagnost
+     @Synchronized fun disconnect() {
+         generation++
+         job?.cancel(); job = null; car = null
+-        socket?.let { open -> if (outgoing != null) sayGoodbye(open) else runCatching { open.close() } }; socket = null
++        socket?.let { open -> if (outgoing != null && !legacy) sayGoodbye(open) else runCatching { open.close() } }; socket = null
+         outgoing = null; session = null; lastCommand = null
+         mutable.value = VehicleLinkState()
+     }
+@@ -167,7 +170,7 @@ class VehicleEngine(private val scope: CoroutineScope, private val log: Diagnost
+     private suspend fun open(headUnit: HeadUnit, own: Long, attempt: Attempt): HeadUnitSocket? = coroutineScope {
+         for (fallback in listOf(false, true)) {
+             if (fallback) delay(timings.betweenSockets)
+-            val candidate = try { headUnit.socket(fallback) } catch (_: IOException) { null } ?: continue
++            val candidate = try { headUnit.socket(if (legacy) !fallback else fallback) } catch (_: IOException) { null } ?: continue
+             var connected = false
+             val deadline = launch { delay(timings.connect); runCatching { candidate.close() } }
+             try {
+@@ -195,7 +198,9 @@ class VehicleEngine(private val scope: CoroutineScope, private val log: Diagnost
+             coroutineScope {
+                 attempt.opened = now()
+                 owned(own) { trialSince = 0; healthAsked = 0; pageNamed = 0; pageDue = false; misses = 0 }
+-                val protocol = VehicleSession(timings.silence, now)
++                val protocol: CarSession = if (legacy) LegacySession(timings.silence, now) else VehicleSession(timings.silence, now)
++                // The original retries its startup for well over a minute before giving up.
++                val patience = if (legacy) maxOf(timings.silence, LEGACY_STARTUP_MILLIS) else timings.silence
+                 val queue = Channel<ByteArray>(32)
+                 owned(own) {
+                     session = protocol; outgoing = queue
+@@ -216,7 +221,7 @@ class VehicleEngine(private val scope: CoroutineScope, private val log: Diagnost
+                     // A flood of polls needs one answer, not an unbounded backlog of them.
+                     if (scheduled.tryAcquire()) launch { try { delay(write.delayMillis); queue.send(write.bytes) } finally { scheduled.release() } }
+                 }
+-                fun name(page: HeadUnitPage) = schedule(listOf(SessionWrite(VehicleCommands.page(page), timings.page)))
++                fun name(page: HeadUnitPage) { if (!legacy) schedule(listOf(SessionWrite(VehicleCommands.page(page), timings.page))) }
+                 var lastAccepted = attempt.opened
+                 val clock = Any()
+                 launch {
+@@ -225,7 +230,7 @@ class VehicleEngine(private val scope: CoroutineScope, private val log: Diagnost
+                         delay(timings.tick)
+                         val time = now()
+                         if (!permitted()) { end(EndReason.PERMISSION_REVOKED); break }
+-                        if (time - synchronized(clock) { lastAccepted } > timings.silence) {
++                        if (time - synchronized(clock) { lastAccepted } > (if (protocol.ready) timings.silence else patience)) {
+                             end(if (attempt.bytes == 0L) EndReason.NO_REPLY else dropped()); break
+                         }
+                         // Always said once, even if the head unit already spoke; repeated only until it answers.
+@@ -233,6 +238,7 @@ class VehicleEngine(private val scope: CoroutineScope, private val log: Diagnost
+                             hello = time + timings.helloAgain
+                             schedule(protocol.prompt(first = attempt.hellos++ == 0, timings.page))
+                         }
++                        schedule(protocol.poll())
+                         owned(own) {
+                             mutable.update { it.copy(vehicle = protocol.current()) }
+                             if (protocol.ready && !protocol.busy) healthTurn(protocol, queue, time)
+@@ -289,23 +295,24 @@ class VehicleEngine(private val scope: CoroutineScope, private val log: Diagnost
+     @Synchronized fun show(page: HeadUnitPage) {
+         if (page == this.page) return
+         this.page = page; pageSince = now(); asked.clear()
+-        if (mutable.value.link == VehicleLink.ACTIVE) outgoing?.trySend(VehicleCommands.page(page))
++        if (!legacy && mutable.value.link == VehicleLink.ACTIVE) outgoing?.trySend(VehicleCommands.page(page))
+     }
+-    private fun sendIf(possible: Boolean, bytes: () -> ByteArray) = if (possible) send(bytes()) else CommandStatus.UNAVAILABLE
++    /** Newer-format commands; a first-generation car would not understand them. */
++    private fun sendIf(possible: Boolean, bytes: () -> ByteArray) = if (possible && !legacy) send(bytes()) else CommandStatus.UNAVAILABLE
+     private val media get() = mutable.value.vehicle.media
+     private fun radioAvailable() = media?.source == 4
+     private fun climateAvailable() = mutable.value.vehicle.climate?.hasStatus == true
+-    override fun media(action: MediaAction) = sendIf(media.let { it?.source != null || it?.playback != null || it?.volume != null }) { VehicleCommands.media(action) }
++    override fun media(action: MediaAction) = if (legacy) LegacyCommands.media(action)?.let { send(it) } ?: CommandStatus.UNAVAILABLE else sendIf(media.let { it?.source != null || it?.playback != null || it?.volume != null }) { VehicleCommands.media(action) }
+     override fun refreshStations() = sendIf(radioAvailable()) { VehicleCommands.refreshStations(am = media?.radioBand in 4..7) }
+-    override fun units(metric: Boolean) = send(VehicleCommands.units(metric))
+-    override fun resetEcoSense() = send(VehicleCommands.resetEcoSense())
+-    override fun volume(value: Int) = send(VehicleCommands.volume(value))
+-    override fun radioMute(muted: Boolean) = send(VehicleCommands.radioMute(muted))
++    override fun units(metric: Boolean) = sendIf(true) { VehicleCommands.units(metric) }
++    override fun resetEcoSense() = sendIf(true) { VehicleCommands.resetEcoSense() }
++    override fun volume(value: Int) = send(if (legacy) LegacyCommands.volume(value) else VehicleCommands.volume(value))
++    override fun radioMute(muted: Boolean) = send(if (legacy) LegacyCommands.media(MediaAction.PLAY)!! else VehicleCommands.radioMute(muted))
+     override fun radioPreset(position: Int) = sendIf(radioAvailable()) { VehicleCommands.radioPreset(position) }
+     override fun nextRadioBand() = sendIf(radioAvailable()) { VehicleCommands.nextRadioBand() }
+     override fun storeRadioPreset(position: Int): CommandStatus {
+         val station = media?.station?.trim()
+-        if (!radioAvailable() || station == null || !station.matches(Regex("[0-9]{2,4}(\\.[0-9]{1,2})?"))) return CommandStatus.UNAVAILABLE
++        if (legacy || !radioAvailable() || station == null || !station.matches(Regex("[0-9]{2,4}(\\.[0-9]{1,2})?"))) return CommandStatus.UNAVAILABLE
+         val parts = station.split('.')
+         return send(VehicleCommands.storeRadioPreset(position, parts[0].toInt(), parts.getOrNull(1)?.toInt() ?: 0))
+     }
+@@ -313,5 +320,5 @@ class VehicleEngine(private val scope: CoroutineScope, private val log: Diagnost
+     override fun fan(level: Int) = sendIf(climateAvailable()) { VehicleCommands.fan(level) }
+     override fun temperature(value: Double) = sendIf(climateAvailable() && session?.celsius == true) { VehicleCommands.temperature(value) }
+     override fun vent(mode: Int) = sendIf(climateAvailable()) { VehicleCommands.vent(mode) }
+-    private companion object { const val GOODBYE_MILLIS = 300L; const val ASK_TIMES = 3 }
++    private companion object { const val GOODBYE_MILLIS = 300L; const val ASK_TIMES = 3; const val LEGACY_STARTUP_MILLIS = 100_000L }
+ }
+diff --git a/core/src/test/kotlin/org/opensense/core/LegacySessionTest.kt b/core/src/test/kotlin/org/opensense/core/LegacySessionTest.kt
+new file mode 100644
+index 0000000..aac87d9
+--- /dev/null
++++ b/core/src/test/kotlin/org/opensense/core/LegacySessionTest.kt
+@@ -0,0 +1,28 @@
++package org.opensense.core
++
++import org.junit.Assert.*
++import org.junit.Test
++import org.opensense.core.protocol.*
++
++class LegacySessionTest {
++    private fun reply(feature: Int, function: Int, vararg payload: Int): ByteArray {
++        val b = (listOf(0xed, 1, 1, 0, 0x21, feature, function, payload.size) + payload.toList() + listOf(0, 0, 0xee)).map(Int::toByte).toByteArray()
++        val crc = LegacyCrc16.compute(b, 8 + payload.size)
++        b[8 + payload.size] = (crc shr 8).toByte(); b[9 + payload.size] = crc.toByte()
++        return b
++    }
++    @Test fun readingsArriveWithoutAStartupReply() {
++        val session = LegacySession(now = { 1000L })
++        val update = session.receive(reply(2, 1, 0, 0, 0, 1, 44))
++        assertTrue(session.ready)
++        assertEquals(300, session.vehicle.range)
++        assertEquals(1, update.writes.size)
++        assertEquals(9, session.poll().size)
++    }
++    @Test fun splitMessagesAndSources() {
++        val session = LegacySession(now = { 1000L })
++        val bytes = reply(4, 1, 10, 0, 0, 0, 0)
++        session.receive(bytes.copyOfRange(0, 5)); session.receive(bytes.copyOfRange(5, bytes.size))
++        assertEquals(3, session.vehicle.media?.source)
++    }
++}
