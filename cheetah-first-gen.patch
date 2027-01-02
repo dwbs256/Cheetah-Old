@@ -146,10 +146,10 @@ index 0000000..5ea48ee
 +}
 diff --git a/core/src/main/kotlin/org/opensense/core/protocol/LegacySession.kt b/core/src/main/kotlin/org/opensense/core/protocol/LegacySession.kt
 new file mode 100644
-index 0000000..bfdbc96
+index 0000000..cbffe40
 --- /dev/null
 +++ b/core/src/main/kotlin/org/opensense/core/protocol/LegacySession.kt
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,136 @@
 +package org.opensense.core.protocol
 +
 +import org.opensense.core.model.*
@@ -213,19 +213,28 @@ index 0000000..bfdbc96
 +        return SessionUpdate(writes, accepted, rejected)
 +    }
 +
++    /**
++     * One message at a time, well apart, as the original did: it left half a second or more between
++     * readings and four seconds between alert questions.
++     */
 +    @Synchronized override fun poll(): List<SessionWrite> {
 +        if (!ready) return emptyList()
 +        val time = now()
-+        val writes = mutableListOf<ByteArray>()
++        val writes = mutableListOf<SessionWrite>()
 +        if (polled == 0L || time - polled >= POLL_MILLIS) {
 +            polled = time
-+            listOf(2 to 1, 3 to 1, 4 to 1, 4 to 2, 4 to 3).forEach { writes += LegacyCommands.request(it.first, it.second) }
++            listOf(2 to 1, 3 to 1, 4 to 1, 4 to 2, 4 to 3).forEachIndexed { i, ask ->
++                writes += SessionWrite(LegacyCommands.request(ask.first, ask.second), i * 500L)
++            }
 +        }
 +        if (alerted == 0L || time - alerted >= ALERT_MILLIS) {
 +            alerted = time
-+            listOf(5, 2, 1, 4).forEach { writes += LegacyCommands.alertQuery(it) }
++            // Each falls in a quiet half of a reading cycle.
++            listOf(5, 2, 1, 4).forEachIndexed { i, function ->
++                writes += SessionWrite(LegacyCommands.alertQuery(function), 3_000L + i * POLL_MILLIS)
++            }
 +        }
-+        return writes.mapIndexed { i, b -> SessionWrite(b, i * 150L) }
++        return writes
 +    }
 +
 +    private fun flag(i: Int) = when (i) { 0 -> false; 1 -> true; else -> null }
@@ -236,7 +245,7 @@ index 0000000..bfdbc96
 +        vehicle = when {
 +            feature == 1 && p.isNotEmpty() -> when (function) {
 +                1 -> vehicle.copy(service = p[0]); 2 -> vehicle.copy(doors = p[0]); 4 -> vehicle // No brake reading in this app yet.
-+                5 -> vehicle // Tyre codes of this generation are not understood well enough to show.
++                5 -> if (p.size >= 17) tyres(p) else return false
 +                else -> return false
 +            }
 +            feature == 2 && function == 1 && p.size >= 5 -> vehicle.copy(wipers = p[0], parkLamp = p[1], lamps = p[2], range = p.word(3))
@@ -254,6 +263,18 @@ index 0000000..bfdbc96
 +        }
 +        return true
 +    }
++    /**
++     * As the original reads it: three wheel sets for low, high and hot at 3 to 5, then temperatures
++     * (signed Celsius) and pressures (psi) for front left, front right, rear right, rear left, spare.
++     */
++    private fun tyres(p: List<Int>) = vehicle.copy(
++        tyres = listOf("Front left", "Front right", "Rear right", "Rear left", "Spare").mapIndexed { i, label ->
++            val heat = p[7 + i].let { if (it > 127) it - 256 else it }
++            // Zero is how the original's screen knew there was no reading.
++            TyreReading(label, p[12 + i].takeIf { it in 8..69 }?.toString(), heat.takeIf { it != 0 && it >= -40 }?.toString())
++        },
++        tyreAlerts = TyreAlerts(high = p[4] and 31, low = p[3] and 31, hot = p[5] and 31))
++
 +    /** From the original's numbering (1-5 radio bands, 6 CD, 8 USB, 9 iPod, 10 Bluetooth, 11 AUX) to the screens'. */
 +    private fun source(code: Int): Int? = when (code) {
 +        in 1..5 -> 4; 6, 12 -> 5; 8, 13 -> 1; 9 -> 0; 10 -> 3; 11 -> 2; else -> null
@@ -263,7 +284,7 @@ index 0000000..bfdbc96
 +        if (now() - lastAccepted > silence) vehicle = LiveVehicle()
 +        return vehicle
 +    }
-+    private companion object { const val POLL_MILLIS = 5_000L; const val ALERT_MILLIS = 20_000L }
++    private companion object { const val POLL_MILLIS = 6_000L; const val ALERT_MILLIS = 24_000L }
 +}
 diff --git a/core/src/main/kotlin/org/opensense/core/protocol/VehicleSession.kt b/core/src/main/kotlin/org/opensense/core/protocol/VehicleSession.kt
 index 97d8329..5455fc6 100644
@@ -469,10 +490,10 @@ index 4bdbdf7..13382ff 100644
  }
 diff --git a/core/src/test/kotlin/org/opensense/core/LegacySessionTest.kt b/core/src/test/kotlin/org/opensense/core/LegacySessionTest.kt
 new file mode 100644
-index 0000000..aac87d9
+index 0000000..337d2ab
 --- /dev/null
 +++ b/core/src/test/kotlin/org/opensense/core/LegacySessionTest.kt
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,38 @@
 +package org.opensense.core
 +
 +import org.junit.Assert.*
@@ -499,5 +520,15 @@ index 0000000..aac87d9
 +        val bytes = reply(4, 1, 10, 0, 0, 0, 0)
 +        session.receive(bytes.copyOfRange(0, 5)); session.receive(bytes.copyOfRange(5, bytes.size))
 +        assertEquals(3, session.vehicle.media?.source)
++    }
++    @Test fun tyresAndDoorsFromAlerts() {
++        val session = LegacySession(now = { 1000L })
++        session.receive(reply(1, 5, 0, 0, 0, 2, 0, 0, 0, 30, 31, 32, 33, 0, 35, 26, 34, 35, 0))
++        assertEquals("35", session.vehicle.tyre(org.opensense.core.model.Wheel.FRONT_LEFT)?.pressure)
++        assertEquals("26", session.vehicle.tyre(org.opensense.core.model.Wheel.FRONT_RIGHT)?.pressure)
++        assertEquals("32", session.vehicle.tyre(org.opensense.core.model.Wheel.REAR_RIGHT)?.temperature)
++        assertEquals(2, session.vehicle.tyreAlerts?.low)
++        session.receive(reply(1, 2, 4))
++        assertEquals(4, session.vehicle.doors)
 +    }
 +}
